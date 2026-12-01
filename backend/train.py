@@ -3,15 +3,20 @@
 Run (from the backend folder, virtual environment active):
     python train.py
     python train.py --seed 7          # a different random split, to see how much accuracy varies
+    python train.py --seed 7 --no-save   # same, but keep the saved model as it is
 
 Steps:
-  1. Load data/landmarks/*.json through dataset.py (same preprocessing as the API).
-  2. Split per sign: 2 videos for the test set, 1 for validation, the rest for training.
-     The test videos are never seen during training, so the test accuracy is honest.
+  1. Load data/landmarks/*.json (the 10 signs) and data/other/*.json (the OTHER
+     class: one video each of 200 other signs) through dataset.py.
+  2. Split: for each sign, 2 videos for the test set, 1 for validation, the rest for
+     training. OTHER is split by sign (20% / 10% / 70% of its signs), so the test set
+     has unknown signs the model has never seen in any form.
   3. Augment the training videos (rotate, scale, noise, change speed, mirror) to make
      many slightly different copies, because 8-9 videos per sign is very little.
-  4. Train the LSTM, stopping when the validation loss stops improving.
-  5. Report accuracy and a confusion matrix on the test set, and save:
+  4. Train the LSTM with class weights (OTHER has many more videos than each sign),
+     stopping when the validation loss stops improving.
+  5. Report on the test set with the API's rule (best class OTHER, or confidence
+     below the threshold = "not recognised"), and save:
        models/sign_lstm.keras   the trained model (main.py loads it)
        models/labels.json       sign names in the order of the model's outputs
        models/report.json       split, settings, accuracy and confusion matrix
@@ -28,26 +33,43 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")  # hide TensorFlow's start-up
 
 import numpy as np
 
-from dataset import MIN_HAND_FRAMES, load_dataset
-from preprocess import FEATURES_PER_FRAME, NUM_POINTS, SEQUENCE_LENGTH
+from dataset import MIN_HAND_FRAMES, OTHER, load_dataset
+from preprocess import MAX_GAP_MS, FEATURES_PER_FRAME, NUM_POINTS, SEQUENCE_LENGTH
 
 HERE = Path(__file__).parent
 MODELS = HERE / "models"
 
 TEST_PER_SIGN = 2
 VAL_PER_SIGN = 1
+OTHER_TEST_SHARE = 0.2  # share of the OTHER signs kept for testing
+OTHER_VAL_SHARE = 0.1
 
 
 # --- 1. Split -------------------------------------------------------------
 
-def split_per_sign(y, rng):
-    """Returns index arrays (train, val, test), the same number of test/val videos for every sign."""
+def split(y, groups, labels, rng):
+    """Returns index arrays (train, val, test).
+
+    Known signs: the same number of test/val videos for every sign.
+    OTHER: whole signs go to one split, so "AIRPORT" in the test set means the
+    model never trained on AIRPORT. That is what an unknown sign is in real use.
+    """
+    other = labels.index(OTHER) if OTHER in labels else None
     train, val, test = [], [], []
-    for sign in np.unique(y):
-        idx = rng.permutation(np.where(y == sign)[0])
+    for c in range(len(labels)):
+        if c == other:
+            continue
+        idx = rng.permutation(np.where(y == c)[0])
         test += list(idx[:TEST_PER_SIGN])
         val += list(idx[TEST_PER_SIGN : TEST_PER_SIGN + VAL_PER_SIGN])
         train += list(idx[TEST_PER_SIGN + VAL_PER_SIGN :])
+
+    if other is not None:
+        signs = rng.permutation(np.unique(groups[y == other]))
+        n_test, n_val = round(len(signs) * OTHER_TEST_SHARE), round(len(signs) * OTHER_VAL_SHARE)
+        test_signs, val_signs = set(signs[:n_test]), set(signs[n_test : n_test + n_val])
+        for i in np.where(y == other)[0]:
+            (test if groups[i] in test_signs else val if groups[i] in val_signs else train).append(i)
     return np.array(train), np.array(val), np.array(test)
 
 
@@ -149,22 +171,46 @@ def print_confusion(matrix, labels):
         print(f"{label[:11]:<12}" + " ".join(f"{v:>6}" for v in row))
 
 
+def class_weights(y, num_classes):
+    """Makes every class count the same in the loss, however many videos it has:
+    weight = all videos / (number of classes x videos of this class)."""
+    counts = np.bincount(y, minlength=num_classes)
+    return {c: len(y) / (num_classes * counts[c]) for c in range(num_classes) if counts[c]}
+
+
+def decide(probabilities, labels, threshold):
+    """The API's rule (see main.py): the index of the recognised sign, or None for
+    "not recognised" (the best class is OTHER, or its confidence is too low)."""
+    best = int(probabilities.argmax())
+    if labels[best] == OTHER or probabilities[best] < threshold:
+        return None
+    return best
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--seed", type=int, default=42, help="random seed for the split, augmentation and weights")
     parser.add_argument("--copies", type=int, default=20, help="augmented copies of each training video")
     parser.add_argument("--epochs", type=int, default=300, help="maximum epochs (early stopping usually ends sooner)")
     parser.add_argument("--patience", type=int, default=30, help="epochs without validation improvement before stopping")
+    parser.add_argument("--threshold", type=float, default=0.8, help="confidence below this = not recognised (as in main.py)")
+    parser.add_argument("--no-save", action="store_true", help="only report; don't overwrite the saved model")
+    parser.add_argument("--max-gap-ms", type=int, default=MAX_GAP_MS,
+                        help="fill hand gaps up to this long; 0 = off (main.py always uses preprocess.MAX_GAP_MS)")
+    parser.add_argument("--no-other", action="store_true", help="train without the OTHER class (for comparison)")
     args = parser.parse_args()
 
     from tensorflow import keras
     keras.utils.set_random_seed(args.seed)  # same seed -> same split and same result
     rng = np.random.default_rng(args.seed)
 
-    X, y, labels, ids, skipped = load_dataset()
-    print(f"{len(X)} videos, {len(labels)} signs ({len(skipped)} skipped: fewer than {MIN_HAND_FRAMES} hand frames)")
+    options = {"max_gap_ms": args.max_gap_ms}
+    if args.no_other:
+        options["other_folder"] = None
+    X, y, labels, ids, groups, skipped = load_dataset(**options)
+    print(f"{len(X)} videos, {len(labels)} classes ({len(skipped)} skipped: fewer than {MIN_HAND_FRAMES} hand frames)")
 
-    train, val, test = split_per_sign(y, rng)
+    train, val, test = split(y, groups, labels, rng)
     X_train, y_train = augmented_set(X[train], y[train], args.copies, rng)
     print(f"train {len(train)} videos -> {len(X_train)} with augmentation, val {len(val)}, test {len(test)}")
 
@@ -178,33 +224,60 @@ def main():
         epochs=args.epochs,
         batch_size=32,
         shuffle=True,
+        class_weight=class_weights(y_train, len(labels)),
         callbacks=[stop],
         verbose=2,
     )
 
     probabilities = model.predict(X[test], verbose=0)
-    predicted = probabilities.argmax(axis=1)
-    accuracy = float(np.mean(predicted == y[test]))
-    top3 = float(np.mean([y[test][i] in probabilities[i].argsort()[-3:] for i in range(len(test))]))
-    matrix = confusion_matrix(y[test], predicted, len(labels))
+    true = y[test]
+    matrix = confusion_matrix(true, probabilities.argmax(axis=1), len(labels))
+    decisions = [decide(p, labels, args.threshold) for p in probabilities]
+
+    other = labels.index(OTHER) if OTHER in labels else None
+    known = [i for i in range(len(test)) if true[i] != other]
+    unknown = [i for i in range(len(test)) if true[i] == other]
+
+    # Known signs: recognised correctly, taken for another sign, or not recognised.
+    correct = sum(1 for i in known if decisions[i] == true[i])
+    wrong = sum(1 for i in known if decisions[i] is not None and decisions[i] != true[i])
+    rejected = len(known) - correct - wrong
+    # Ignoring OTHER and the threshold: is the most likely of the 10 signs right?
+    # (Comparable with the accuracy of the first model, which had no OTHER class.)
+    signs_only = [i for i in range(len(labels)) if i != other]
+    closed = float(np.mean([signs_only[int(probabilities[i][signs_only].argmax())] == true[i] for i in known]))
+    # Unknown signs: "not recognised" is the right answer.
+    unknown_rejected = sum(1 for i in unknown if decisions[i] is None)
 
     print(f"\nStopped after {len(history.history['loss'])} epochs (best at {stop.best_epoch + 1}).")
-    print(f"Test accuracy: {accuracy:.0%} ({int(np.sum(predicted == y[test]))}/{len(test)} videos)   top-3: {top3:.0%}")
+    print(f"\nKnown signs: {len(known)} test videos (threshold {args.threshold:.0%})")
+    print(f"  recognised correctly  {correct:>3}  {correct / len(known):>4.0%}")
+    print(f"  taken for another     {wrong:>3}  {wrong / len(known):>4.0%}")
+    print(f"  not recognised        {rejected:>3}  {rejected / len(known):>4.0%}")
+    print(f"  best of the 10 signs right, ignoring OTHER and threshold: {closed:.0%}")
+    if unknown:
+        print(f"Unknown signs: {len(unknown)} test videos of signs never seen in training")
+        print(f"  not recognised (good) {unknown_rejected:>3}  {unknown_rejected / len(unknown):>4.0%}")
+        print(f"  taken for a sign      {len(unknown) - unknown_rejected:>3}  {1 - unknown_rejected / len(unknown):>4.0%}")
     print_confusion(matrix, labels)
 
+    if args.no_save:
+        return
     MODELS.mkdir(exist_ok=True)
     model.save(MODELS / "sign_lstm.keras")
     (MODELS / "labels.json").write_text(json.dumps(labels, indent=2), encoding="utf-8")
     report = {
         "seed": args.seed,
         "settings": {"copies": args.copies, "maxEpochs": args.epochs, "patience": args.patience,
-                     "minHandFrames": MIN_HAND_FRAMES, "testPerSign": TEST_PER_SIGN, "valPerSign": VAL_PER_SIGN},
+                     "threshold": args.threshold, "maxGapMs": args.max_gap_ms, "noOther": args.no_other, "minHandFrames": MIN_HAND_FRAMES,
+                     "testPerSign": TEST_PER_SIGN, "valPerSign": VAL_PER_SIGN, "otherTestShare": OTHER_TEST_SHARE},
         "videos": {"train": len(train), "val": len(val), "test": len(test), "skipped": [s[0] for s in skipped]},
         "testVideoIds": [ids[i] for i in test],
         "epochs": len(history.history["loss"]),
         "bestEpoch": stop.best_epoch + 1,
-        "testAccuracy": accuracy,
-        "testTop3Accuracy": top3,
+        "knownSigns": {"testVideos": len(known), "correct": correct, "wrong": wrong, "notRecognised": rejected,
+                       "bestOfTenAccuracy": closed},
+        "unknownSigns": {"testVideos": len(unknown), "notRecognised": unknown_rejected},
         "labels": labels,
         "confusionMatrix": matrix.tolist(),
         "history": {k: [round(float(v), 4) for v in vals] for k, vals in history.history.items()},

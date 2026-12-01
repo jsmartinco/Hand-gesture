@@ -11,6 +11,9 @@ extract_landmarks.py:
       "frames": [ {"t": 0, "left": [[x, y, z] x 21] or None, "right": ...}, ... ]
     }
 
+Steps: trim hand-less frames at the ends, optionally fill short gaps in each hand,
+resample to 60 frames, then normalise each hand.
+
 Output: numpy array of shape (SEQUENCE_LENGTH, FEATURES_PER_FRAME) = (60, 126):
 one row per frame, holding left hand (21 points x 3) then right hand (21 x 3).
 A hand that isn't visible is all zeros.
@@ -21,6 +24,15 @@ import numpy as np
 SEQUENCE_LENGTH = 60
 NUM_POINTS = 21
 FEATURES_PER_FRAME = 2 * NUM_POINTS * 3
+
+# A hand missing for at most this long, with the same hand visible before and
+# after, is filled in. In two-handed signs where the hands touch or overlap,
+# MediaPipe often loses one hand for a moment; without this, MOTHER looked
+# one-handed in 38% of its training frames.
+# OFF by default (0): over 5 seeds it lowered accuracy on known signs
+# (best of 10: 72% with 500 ms vs 79% without; see MODEL.md). Kept so it can
+# be tested again with more data: python train.py --max-gap-ms 500
+MAX_GAP_MS = 0
 
 # MediaPipe hand landmark numbers (https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker)
 WRIST = 0
@@ -65,6 +77,34 @@ def trim(frames):
     return frames[with_hands[0] : with_hands[-1] + 1]
 
 
+def frame_time(frame, index):
+    t = frame.get("t")
+    return index * 1000 / 30 if t is None else t
+
+
+def fill_gaps(frames, max_gap_ms=MAX_GAP_MS):
+    """Fills short gaps where one hand disappears and comes back.
+
+    For each hand separately: if it is visible at frame i, missing until frame j,
+    and visible again at j, and the gap lasts at most max_gap_ms, the missing
+    frames get positions on the straight line between frame i and frame j
+    (linear interpolation by time). Longer gaps stay empty: the hand really
+    was out of view. Returns new frames; the input is not changed.
+    """
+    frames = [dict(f) for f in frames]
+    times = [frame_time(f, i) for i, f in enumerate(frames)]
+    for side in ("left", "right"):
+        visible = [i for i, f in enumerate(frames) if f.get(side) is not None]
+        for i, j in zip(visible, visible[1:]):
+            if j - i < 2 or times[j] - times[i] > max_gap_ms:
+                continue  # no gap, or too long
+            before, after = np.array(frames[i][side]), np.array(frames[j][side])
+            for k in range(i + 1, j):
+                w = (times[k] - times[i]) / (times[j] - times[i])  # 0 at i, 1 at j
+                frames[k][side] = ((1 - w) * before + w * after).tolist()
+    return frames
+
+
 def resample(frames, length=SEQUENCE_LENGTH):
     """Picks `length` frames evenly spread over the recording's duration.
 
@@ -72,14 +112,14 @@ def resample(frames, length=SEQUENCE_LENGTH):
     both become `length` frames covering the whole sign. Short clips repeat frames,
     long ones skip frames. Frames without "t" are assumed to be 30 fps.
     """
-    times = np.array([f.get("t", i * 1000 / 30) for i, f in enumerate(frames)], dtype=np.float64)
+    times = np.array([frame_time(f, i) for i, f in enumerate(frames)], dtype=np.float64)
     targets = np.linspace(times[0], times[-1], length)
     # For each target time, the index of the closest real frame.
     nearest = np.abs(times[:, None] - targets[None, :]).argmin(axis=0)
     return [frames[i] for i in nearest]
 
 
-def preprocess(recording):
+def preprocess(recording, max_gap_ms=MAX_GAP_MS):
     """Recording dict -> array of shape (SEQUENCE_LENGTH, FEATURES_PER_FRAME).
 
     Raises ValueError with a readable message if the recording can't be used.
@@ -93,6 +133,8 @@ def preprocess(recording):
     frames = trim(recording.get("frames") or [])
     if not frames:
         raise ValueError("No hand was found in any frame.")
+    if max_gap_ms:  # 0 switches gap filling off (train.py --max-gap-ms 0, for comparison)
+        frames = fill_gaps(frames, max_gap_ms)
 
     rows = []
     for frame in resample(frames):

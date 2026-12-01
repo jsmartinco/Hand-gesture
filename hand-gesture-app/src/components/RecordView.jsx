@@ -164,12 +164,20 @@ function PredictionResult({ prediction }) {
   if (prediction.status === 'loading') return <p className="hint">Recognising…</p>
   if (prediction.status === 'error') return <p className="notice error">{prediction.message}</p>
 
-  const { sign, confidence, top = [] } = prediction.data
+  // recognised is false when the backend's confidence is below its threshold:
+  // the sign is probably not one the model knows, so we show it only as a guess.
+  const { recognised = true, sign, confidence, top = [] } = prediction.data
   return (
     <div className="prediction">
-      <span className="field-label">Recognised sign</span>
-      <div className="prediction-sign">{sign}</div>
-      <div className="prediction-confidence">{percent(confidence)} confidence</div>
+      <span className="field-label">{recognised ? 'Recognised sign' : 'Result'}</span>
+      {recognised ? (
+        <div className="prediction-sign">{sign}</div>
+      ) : (
+        <div className="prediction-sign unrecognised">Sign not recognised</div>
+      )}
+      <div className="prediction-confidence">
+        {recognised ? `${percent(confidence)} confidence` : `Best guess: ${sign} (${percent(confidence)}). Try again.`}
+      </div>
       {top.length > 1 && (
         <ol className="prediction-top">
           {top.map((t) => (

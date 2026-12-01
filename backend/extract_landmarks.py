@@ -16,6 +16,7 @@ Examples (run from the backend folder with the virtual environment active):
     python extract_landmarks.py --signs "HELLO,HELP"         # only some signs
     python extract_landmarks.py --count                      # videos on disk per sign, opens nothing
     python extract_landmarks.py --videos ../rgb --labels ../../Train.json --signs-file signs.txt   # full dataset
+    python extract_landmarks.py --videos ../rgb --labels ../../Train.json --signs-file other_signs.txt --limit 1 --out data/other   # OTHER class
 
 Videos already extracted are skipped, so you can stop it and run it again.
 """
@@ -136,7 +137,7 @@ def count_videos(labels, videos_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--signs", help='comma-separated sign labels as written in Train.json, e.g. "HELLO,THANK YOU"')
-    parser.add_argument("--signs-file", type=Path, help="text file with one sign label per line")
+    parser.add_argument("--signs-file", type=Path, help="text file with one sign label per line (# lines are ignored)")
     parser.add_argument("--videos", type=Path, default=DEFAULT_VIDEOS)
     parser.add_argument("--labels", type=Path, default=DEFAULT_LABELS)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -155,7 +156,8 @@ def main():
     if args.signs:
         wanted |= {s.strip() for s in args.signs.split(",") if s.strip()}
     if args.signs_file:
-        wanted |= {line.strip() for line in args.signs_file.read_text(encoding="utf-8").splitlines() if line.strip()}
+        lines = args.signs_file.read_text(encoding="utf-8").splitlines()
+        wanted |= {line.strip() for line in lines if line.strip() and not line.startswith("#")}
     if not wanted:
         wanted = set(labels.values())  # no signs chosen: every sign in the labels file
 

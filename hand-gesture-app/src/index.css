@@ -247,6 +247,11 @@ select {
   color: var(--accent);
 }
 
+.prediction-sign.unrecognised {
+  font-size: 1.2rem;
+  color: var(--text-muted, inherit);
+}
+
 .prediction-confidence {
   font-size: 0.85rem;
   color: var(--text-muted);

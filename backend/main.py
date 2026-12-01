@@ -29,6 +29,12 @@ app.add_middleware(CORSMiddleware, allow_origins=ALLOWED_ORIGINS, allow_methods=
 MODELS = Path(__file__).parent / "models"
 TOP_GUESSES = 3
 
+# A sign is "not recognised" when the model's best class is OTHER (trained on
+# many signs outside the vocabulary) or its confidence is below this threshold.
+# train.py uses the same rule (decide()) to report results.
+CONFIDENCE_THRESHOLD = float(os.environ.get("CONFIDENCE_THRESHOLD", "0.8"))
+OTHER = "OTHER"
+
 
 def load_model():
     if not (MODELS / "sign_lstm.keras").exists():
@@ -62,16 +68,20 @@ class Guess(BaseModel):
 
 
 class Prediction(BaseModel):
-    sign: str
+    recognised: bool  # False if OTHER won or confidence is below CONFIDENCE_THRESHOLD
+    sign: str  # the most likely known sign, shown as a guess when not recognised
     confidence: float
-    top: list[Guess]  # best guesses, highest first
+    top: list[Guess]  # best known signs, highest first (OTHER is never listed)
+    otherConfidence: float = 0.0  # probability that it's none of the known signs
 
 
 # --- Endpoints ---
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "modelLoaded": model is not None, "signs": LABELS}
+    signs = [label for label in LABELS if label != OTHER]
+    return {"status": "ok", "modelLoaded": model is not None, "signs": signs,
+            "otherClass": OTHER in LABELS, "confidenceThreshold": CONFIDENCE_THRESHOLD}
 
 
 @app.post("/predict", response_model=Prediction)
@@ -89,8 +99,20 @@ def predict(recording: Recording):
         )
 
     # The model expects a batch, so features[None] makes it (1, 60, 126).
-    # The answer is one probability per sign, adding up to 1.
+    # The answer is one probability per class (the signs, then OTHER), adding up to 1.
     probabilities = model(features[None], training=False).numpy()[0]
-    best = probabilities.argsort()[::-1][:TOP_GUESSES]  # indexes of the highest first
-    top = [Guess(sign=LABELS[i], confidence=float(probabilities[i])) for i in best]
-    return Prediction(sign=top[0].sign, confidence=top[0].confidence, top=top)
+    ranked = [int(i) for i in probabilities.argsort()[::-1]]  # indexes, highest first
+    other_confidence = float(probabilities[LABELS.index(OTHER)]) if OTHER in LABELS else 0.0
+
+    # Same rule as decide() in train.py.
+    recognised = LABELS[ranked[0]] != OTHER and probabilities[ranked[0]] >= CONFIDENCE_THRESHOLD
+
+    signs = [i for i in ranked if LABELS[i] != OTHER][:TOP_GUESSES]
+    top = [Guess(sign=LABELS[i], confidence=float(probabilities[i])) for i in signs]
+    return Prediction(
+        recognised=recognised,
+        sign=top[0].sign,
+        confidence=top[0].confidence,
+        top=top,
+        otherConfidence=other_confidence,
+    )
